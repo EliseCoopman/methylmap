@@ -6,6 +6,7 @@ import sys
 import gzip
 import shlex
 import base64
+import zlib
 import logging
 import tempfile
 import itertools
@@ -14,6 +15,41 @@ import pandas as pd
 from tqdm import tqdm
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+
+
+# uploads in the web app: the size stated on the page, also checked on the server (the
+# browser's check can be bypassed), and how far a .gz upload may expand
+MAX_UPLOAD_BYTES = 100_000_000
+MAX_DECOMPRESSED_BYTES = 400_000_000
+
+
+class UploadError(ValueError):
+    """An upload that is malformed, too large, or expands too much"""
+
+
+def decode_upload(contents, filename):
+    """
+    The uncompressed bytes of a Dash upload (a data URL with base64 content); .gz files are
+    decompressed. Raises UploadError on malformed, oversized or over-expanding content.
+    """
+    if not isinstance(contents, str) or "," not in contents:
+        raise UploadError("malformed upload")
+    content_string = contents.split(",", 1)[1]
+    if len(content_string) > MAX_UPLOAD_BYTES * 4 // 3 + 4:
+        raise UploadError("upload exceeds the maximum size")
+    try:
+        decoded = base64.b64decode(content_string, validate=True)
+    except ValueError as e:
+        raise UploadError(f"invalid base64 content: {e}") from e
+    if str(filename).endswith(".gz"):
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(decoded)) as gz:
+                decoded = gz.read(MAX_DECOMPRESSED_BYTES + 1)
+        except (OSError, EOFError, zlib.error) as e:
+            raise UploadError(f"invalid gzip content: {e}") from e
+        if len(decoded) > MAX_DECOMPRESSED_BYTES:
+            raise UploadError("decompressed upload exceeds the maximum size")
+    return decoded
 
 
 def read_mods(args, window, upload_data, filename, last_modified):
@@ -190,40 +226,25 @@ def parse_modfrequencytable(
     Parsing modfrequencytable input.
     """
     if args is False:
-        content_type, content_string = upload_data.split(",")
-        decoded = base64.b64decode(content_string)
         try:
-            if "tsv" in filename or "tsv.gz" in filename:
-                if window is not None:
-                    if filename.endswith(".gz"):
-                        df = pd.read_csv(
-                            io.BytesIO(decoded), compression="gzip", sep="\t"
-                        ).sort_values("position", ascending=True)
-                    else:
-                        df = pd.read_csv(
-                            io.StringIO(decoded.decode("utf-8")), sep="\t"
-                        ).sort_values("position", ascending=True)
-                    df = df[df["chrom"] == window.chromosome]
-                    df = df[df["position"].between(window.begin, window.end)]
-                    df.drop(
-                        ["chrom"], axis=1, inplace=True
-                    )
-                    df.set_index(["position"], inplace=True)
-                if window is None:
-                    if filename.endswith(".gz"):
-                        df = pd.read_csv(
-                            io.BytesIO(decoded), compression="gzip", sep="\t", nrows=500
-                        ).sort_values("position", ascending=True)
-                    else:
-                        df = pd.read_csv(
-                            io.StringIO(decoded.decode("utf-8")), sep="\t", nrows=500
-                        ).sort_values("position", ascending=True)
-                    # subset the dataframe to one chromosome only
-                    df = df[df["chrom"] == df["chrom"].unique()[0]]
-            else:
+            if not ("tsv" in filename or "tsv.gz" in filename):
                 return
+            decoded = io.BytesIO(decode_upload(upload_data, filename))
+            if window is not None:
+                df = pd.read_csv(decoded, sep="\t").sort_values(
+                    "position", ascending=True
+                )
+                df = df[df["chrom"] == window.chromosome]
+                df = df[df["position"].between(window.begin, window.end)]
+                df = df.drop(["chrom"], axis=1).set_index(["position"])
+            else:
+                df = pd.read_csv(decoded, sep="\t", nrows=500).sort_values(
+                    "position", ascending=True
+                )
+                # subset the dataframe to one chromosome only
+                df = df[df["chrom"] == df["chrom"].unique()[0]]
         except Exception as e:
-            print(e)
+            logging.warning(f"Could not read the uploaded file {filename}: {e}")
             return
 
     else:

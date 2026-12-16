@@ -1,8 +1,8 @@
 import methylmap.plots as plots
 import methylmap.annotation as annot
 import methylmap.dendro as dendrogram
-from methylmap.import_data import read_mods
-from methylmap.region import Region
+from methylmap.import_data import read_mods, decode_upload, UploadError, MAX_UPLOAD_BYTES
+from methylmap.region import Region, RegionError
 from methylmap.process_1000Genomes import process_1000Genomes
 from methylmap.version import __version__
 
@@ -25,28 +25,72 @@ import dash
 import dash_bootstrap_components as dbc
 from dash import Dash, dcc, html, Input, Output, State, ctx
 
-app = Dash(__name__, external_stylesheets=[dbc.themes.BOOTSTRAP])
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+# Largest callback request accepted: an upload of up to MAX_UPLOAD_BYTES grows by a third
+# as base64 and is sent along with every callback that takes it, plus the stored data
+MAX_REQUEST_BYTES = 200 * 1024 * 1024
 
 
-def main():
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(levelname)s - %(message)s",
-        handlers=[logging.StreamHandler()],
-    )
-    args = get_args()
-    annotation_dir = args.annotationdir
+def normalize_base_path(path):
+    """'/sub', 'sub/' or '/sub/' -> '/sub/'; empty or None -> '/'"""
+    path = (path or "").strip("/")
+    return f"/{path}/" if path else "/"
+
+
+def annotation_options(annotation_dir):
+    """The annotation files offered in the app: <name>_sorted.gff3.gz in annotation_dir"""
     file_paths = glob.glob(os.path.join(annotation_dir, "*_sorted.gff3.gz"))
-    formatted_list = []
-    for file_path in file_paths:
-        file_name = os.path.basename(file_path).replace("_sorted.gff3.gz", "")
-        entry = {
-            "label": file_name.capitalize(),
-            "value": file_name,
-        }
-        formatted_list.append(entry)
+    return sorted(
+        os.path.basename(path).replace("_sorted.gff3.gz", "") for path in file_paths
+    )
+
+
+def annotation_path(annotation_dir, name, allowed):
+    """
+    The path of an annotation chosen in the app. The name comes from the browser, so only
+    names of files found at startup are accepted (no path traversal); None otherwise.
+    """
+    if name not in allowed:
+        return None
+    return os.path.join(annotation_dir, f"{name}_sorted.gff3.gz")
+
+
+def stored_frame(data):
+    """
+    The DataFrame kept in a dcc.Store (JSON, orient="split"), or None if there is none or it
+    is not such a table: the store's content comes back from the browser, so is untrusted.
+    """
+    if not isinstance(data, str):
+        return None
+    try:
+        parsed = json.loads(data)
+        frame = pd.DataFrame(parsed["data"], columns=parsed["columns"])
+        frame.index = parsed["index"]
+    except (ValueError, TypeError, KeyError):
+        return None
+    return frame
+
+
+def create_app(args, *, base_path=None):
+    app = Dash(
+        __name__,
+        external_stylesheets=[dbc.themes.BOOTSTRAP],
+        # serve under a sub path (e.g. behind a reverse proxy); routes and assets follow it
+        url_base_pathname=normalize_base_path(base_path),
+    )
+    app.title = "methylmap"
+    # Reject oversized callback requests before they reach a callback; dcc.Upload's
+    # max_size is only enforced in the browser.
+    app.server.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
+    annotation_dir = args.annotationdir
+    formatted_list = [
+        {"label": name.capitalize(), "value": name}
+        for name in annotation_options(annotation_dir)
+    ]
 
     db = args.db
+    if not os.path.exists(db + ".tbi"):
+        sys.exit(f"ERROR: {db}.tbi 1000Genomes --db input not found")
     gff = args.gff
     genes_to_coords = make_gene_to_coords_dict(gff)
 
@@ -524,7 +568,7 @@ def main():
                                     "margin": "10px",
                                 },
                                 multiple=False,
-                                max_size=100000000,
+                                max_size=MAX_UPLOAD_BYTES,
                             ),
                             dcc.Loading(
                                 id="upload-loading",
@@ -825,69 +869,79 @@ def main():
         State("upload-data", "filename"),
     )
     def process_upload(contents, filename):
-        print(filename)
         if contents is None:
             return [html.Div()]
 
-        if not (filename.endswith('.tsv') or filename.endswith('.tsv.gz')):
-            return html.Div(
-            [
-                html.H5(
-                    f"Error: Only .tsv or .tsv.gz files are allowed. The file '{filename}' has an invalid extension.",
-                    style={"fontSize": "12px", "margin": "8px", "color": "red"},
-                ),
-            ]
-        )
+        def message(text, error=True):
+            style = {"fontSize": "12px", "margin": "8px"}
+            if error:
+                style["color"] = "red"
+            return html.Div([html.H5(text, style=style)])
 
-        import base64
-        content_type, content_string = contents.split(",")
-        decoded_content = base64.b64decode(content_string)
-        
-        try:
-            if filename.endswith(".gz"):
-                with gzip.open(io.BytesIO(decoded_content), "rt", encoding="utf-8") as f:
-                    header = f.readline().strip()
-            else:
-                with io.StringIO(decoded_content.decode("utf-8")) as f:
-                    header = f.readline().strip()
-                    print(header)
-            if 'chrom' not in header or 'position' not in header:
-                print("chrom or position not in header")
-                return html.Div(
-                [
-                    html.H5(
-                        f"Error: The file '{filename}' must have 'chrom' and 'position' columns in the first row.",
-                        style={"fontSize": "12px", "margin": "8px", "color": "red"},
-                    ),
-                ]
+        filename = str(filename)
+        if not (filename.endswith(".tsv") or filename.endswith(".tsv.gz")):
+            return message(
+                f"Error: Only .tsv or .tsv.gz files are allowed. The file '{filename}' has an invalid extension."
             )
-
-            return html.Div(
-            [
-                html.H5(
-                    f"File '{filename}' uploaded successfully. Please enter a genomic region and click on the 'Confirm' button.",
-                    style={
-                        "fontSize": "12px",
-                        "margin": "8px",
-                    },
-                ),
-            ]
-        )
-        except Exception as e:
-            return html.Div(
-            [
-                html.H5(
-                    f"Error: Could not process the file '{filename}'. Please ensure it's a valid .tsv or .tsv.gz file.",
-                    style={"fontSize": "12px", "margin": "8px", "color": "red"},
-                ),
-            ]
+        try:
+            decoded = decode_upload(contents, filename)
+        except UploadError as e:
+            logging.warning(f"Rejected upload {filename}: {e}")
+            return message(
+                f"Error: Could not process the file '{filename}' ({e}). Please ensure it's a valid .tsv or .tsv.gz file of at most 100MB."
+            )
+        header = decoded.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if "chrom" not in header or "position" not in header:
+            return message(
+                f"Error: The file '{filename}' must have 'chrom' and 'position' columns in the first row."
+            )
+        return message(
+            f"File '{filename}' uploaded successfully. Please enter a genomic region and click on the 'Confirm' button.",
+            error=False,
         )
 
-    app.title = "methylmap"
+    return app
+
+
+def create_wsgi_app():
+    """Entry point for gunicorn: the data paths come from the environment"""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(levelname)s - %(message)s",
+    )
+    data = os.environ.get("METHYLMAP_DATA", "/data")
+    args = get_args(
+        [
+            "--db",
+            os.environ.get(
+                "METHYLMAP_DB", os.path.join(data, "1000Genomes_all.tsv.gz")
+            ),
+            "--gff",
+            os.environ.get(
+                "METHYLMAP_GFF", os.path.join(data, "annotation", "gencode_sorted.gff3.gz")
+            ),
+            "--annotationdir",
+            os.environ.get("METHYLMAP_ANNOTATIONDIR", os.path.join(data, "annotation")),
+        ]
+    )
+    return create_app(args, base_path=os.environ.get("APP_BASE_PATH")).server
+
+
+def main():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(levelname)s - %(message)s",
+        handlers=[logging.StreamHandler()],
+    )
+    args = get_args()
+    if args.debug and args.host not in LOOPBACK_HOSTS:
+        # the Werkzeug debugger allows code execution; never expose it on the network
+        sys.exit(f"Refusing to run with --debug on non-loopback host {args.host}")
+    app = create_app(args)
     app.run(host=args.host, port=args.port, debug=args.debug)
 
 
-def get_args():
+def get_args(argv=None):
     parser = ArgumentParser(
         description="Plotting tool for population scale nucleotide modifications."
     )
@@ -973,7 +1027,7 @@ def get_args():
         action="version",
         version=f"methylmap {__version__}",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.files:
         if len(args.names) == 0:
             for b in args.files:
@@ -1056,11 +1110,9 @@ def Genome_browser(args, app, gff, genes_to_coords):
         )
         if window is None:
             return None, None
-        json_data_1000Genomes = json.loads(mod_data_1000Genomes)
-        mod_data_1000Genomes = pd.DataFrame(
-            json_data_1000Genomes["data"], columns=json_data_1000Genomes["columns"]
-        )
-        mod_data_1000Genomes.index = json_data_1000Genomes["index"]
+        mod_data_1000Genomes = stored_frame(mod_data_1000Genomes)
+        if mod_data_1000Genomes is None:
+            return None, None
         fig = process_fig(
             mod_data_1000Genomes,
             dendro,
@@ -1130,14 +1182,9 @@ def dcc_store_genome_browser(app, db, genes_to_coords, args):
         window = window_input_1000Genomes(
             args, input_box_1000Genomes, genes_to_coords, gnas
         )
-        if window == (
-            "error",
-            "Input not recognized. Please enter genomic region in a valid format. Example chr20:58,839,718-58,911,192 or chr20:58839718-58911192",
-        ):
-            return (
-                "error",
-                "Input not recognized. Please enter genomic region in a valid format. Example chr20:58,839,718-58,911,192 or chr20:58839718-58911192",
-            )
+        if window == FORMAT_ERROR:
+            # no data: the plot callback would otherwise try to read "error" as data
+            return None, FORMAT_ERROR[1]
         if window == ("The start position must be less than the end position."):
             return (None, "The start position must be lower than the end position.")
         if window == (
@@ -1212,7 +1259,17 @@ def input_box_genomebrowser(app, genes_to_coords, args):
                 )
             else:
                 window = coords
-        window = Region(window)
+        try:
+            window = Region(window)
+        except RegionError:
+            return (
+                html.Div(
+                    dcc.Input(type="text", value="error"),
+                    id="input-box_1000Genomes",
+                    style={"height": "30px", "margin": "0px 2px"},
+                ),
+                None,
+            )
         if "button-o3_1000Genomes" == ctx.triggered_id:
             window = window * 3
         elif "button-o10_1000Genomes" == ctx.triggered_id:
@@ -1255,7 +1312,7 @@ def process_fig(
         logging.info("Performing hierarchical clustering")
         mod_data, den, list_sorted_samples = dendrogram.make_dendro(mod_data)
     if output is not False:
-        mod_data.to_csv(output, sep="\t", na_rep=np.NaN, header=True)
+        mod_data.to_csv(output, sep="\t", na_rep=np.nan, header=True)
     fig = plots.plot_methylation(subplots, mod_data, num_col, num_row, color_scale)
     if annotation:
         window = Region(window)
@@ -1397,6 +1454,8 @@ def mod_freq_data(args, window, upload_data=None, filename=None, last_modified=N
 
 
 def meth_browser(app, args, gff_file, annotation_dir):
+    allowed_annotations = set(annotation_options(annotation_dir))
+
     @app.callback(
         [
             Output(component_id="plot", component_property="children"),
@@ -1433,16 +1492,17 @@ def meth_browser(app, args, gff_file, annotation_dir):
         mod_data,
         input_box,
     ):
-        if annotation == "off":
+        # anything but "on" is off: the value comes from the browser
+        gff = None
+        if annotation != "on":
             annotation = "off"
-            gff = None
-        if annotation == "on":
+        else:
             if annotation_file is None:
                 annotation = "off"
-                gff = None
             else:
-                annotation = "on"
-                gff = annotation_dir + "/" + annotation_file + "_sorted.gff3.gz"
+                # only annotation files found at startup (the value comes from the browser)
+                gff = annotation_path(annotation_dir, annotation_file, allowed_annotations)
+                annotation = "on" if gff else "off"
 
         if input_box["props"]["value"] is None and mod_data is None:
             return None, None
@@ -1465,10 +1525,8 @@ def meth_browser(app, args, gff_file, annotation_dir):
         if num_row is None and num_col is None:
             return None, None
         else:
-            json_data = json.loads(mod_data)
-            mod_data = pd.DataFrame(json_data["data"], columns=json_data["columns"])
-            mod_data.index = json_data["index"]
-            if mod_data.empty:
+            mod_data = stored_frame(mod_data)
+            if mod_data is None or mod_data.empty:
                 return None, "No data for this region"
             # if args.gff:
             #     gff = args.gff
@@ -1542,6 +1600,8 @@ def dcc_store(app, args):
             mod_data = mod_freq_data(
                 args_False, window, upload_data, filename, last_modified
             )
+            if mod_data is None:
+                return None, "Could not read the uploaded file."
             mod_data.drop(columns=["chrom"], inplace=True)
             mod_data.set_index("position", inplace=True)
             json_data = mod_data.to_json(orient="split")
@@ -1575,6 +1635,8 @@ def dcc_store(app, args):
                 mod_data = mod_freq_data(
                     args_False, window_region, upload_data, filename, last_modified
                 )
+                if mod_data is None:
+                    return None, "Could not read the uploaded file."
                 if mod_data.empty:
                     return None, "No data for this region"
                 else:
@@ -1584,84 +1646,70 @@ def dcc_store(app, args):
     return html.Div([dcc.Store(id="intermediate-data")])
 
 
+FORMAT_ERROR = (
+    "error",
+    "Input not recognized. Please enter genomic region in a valid format. Example chr20:58,839,718-58,911,192 or chr20:58839718-58911192",
+)
+
+
 def window_input(
     input_box,
     window,
 ):
     if input_box["props"]["value"] is None and window is None:
-        window = None
-    else:
-        window_input = input_box["props"]["value"] if input_box else window
-        if (
-            validate_input(window_input)
-            == "The start position must be less than the end position."
-        ):
-            return "The start position must be less than the end position."
-        if (
-            validate_input(window_input)
-            == "The region is too large. Please enter a region smaller than 1,000,000 bp."
-        ):
-            return "The region is too large. Please enter a region smaller than 1,000,000 bp."
-        if not validate_input(window_input):
-            return (
-                "error",
-                "Input not recognized. Please enter genomic region in a valid format. Example chr20:58,839,718-58,911,192 or chr20:58839718-58911192",
-            )
-    return window_input
+        return None
+    window_input = input_box["props"]["value"] if input_box else window
+    result = validate_input(window_input)
+    if result is True:
+        return window_input
+    if not result:
+        return FORMAT_ERROR
+    # an error message
+    return result
 
 
 def window_input_1000Genomes(args, input_box, genes_to_coords, window):
     if input_box["props"]["value"] is None and window is None:
-        window = None
-    else:
-        window_input = input_box["props"]["value"] if input_box else window
-        if (
-            validate_input_1000Genomes(window_input, args)
-            == "The start position must be less than the end position."
-        ):
-            return "The start position must be less than the end position."
-        if (
-            validate_input_1000Genomes(window_input, args)
-            == "The region is too large. Please enter a region smaller than 1,000,000 bp."
-        ):
-            return "The region is too large. Please enter a region smaller than 1,000,000 bp."
-        if (
-            validate_input_1000Genomes(window_input, args)
-            == "Invalid chromosome. Chromsome not recognized/not present in the data."
-        ):
-            return (
-                "Invalid chromosome. Chromsome not recognized/not present in the data."
-            )
-        if (
-            validate_input_1000Genomes(window_input, args)
-            == "No data found for the given interval."
-        ):
-            return "No data found for the given interval."
-        if not validate_input_1000Genomes(window_input, args):
-            window_input = window_input.upper()
-            coords = genes_to_coords.get(window_input)
+        return None
+    window_input = input_box["props"]["value"] if input_box else window
+    result = validate_input_1000Genomes(window_input, args)
+    if result is True:
+        return window_input
+    if result:
+        # an error message
+        return result
+    # not a region: maybe a gene name
+    coords = genes_to_coords.get(str(window_input).upper())
+    return coords if coords else FORMAT_ERROR
 
-            if not coords:
-                return (
-                    "error",
-                    "Input not recognized. Please enter genomic region in a valid format. Example chr20:58,839,718-58,911,192 or chr20:58839718-58911192",
-                )
-            else:
-                window_input = coords
 
-    return window_input
+MAX_REGION_SIZE = 1_000_000
+REGION_PATTERN = re.compile(r"^([A-Za-z0-9_.]+):(\d+)-(\d+)$")
+
+
+def parse_region_text(input_text):
+    """
+    (chrom, start, end) from text such as chr20:58,839,718-58,911,192, or None if it is not
+    in that format. The text comes from the browser, so anything else is rejected here.
+    """
+    if not isinstance(input_text, str):
+        return None
+    match = REGION_PATTERN.match(input_text.replace(",", "").strip())
+    if not match:
+        return None
+    chrom, start, end = match.groups()
+    return chrom, int(start), int(end)
 
 
 def validate_input(input_text):
-    input_text = input_text.replace(",", "")
-    if ":" not in input_text or "-" not in input_text:
+    region = parse_region_text(input_text)
+    if region is None:
         return False
-    chrom, positions = input_text.split(":")
-    start, end = map(int, positions.split("-"))
+    chrom, start, end = region
     difference = end - start
     if difference < 0:
         return "The start position must be less than the end position."
-    if difference > 1000000:
+    if difference > MAX_REGION_SIZE:
         return (
             "The region is too large. Please enter a region smaller than 1,000,000 bp."
         )
@@ -1669,36 +1717,26 @@ def validate_input(input_text):
 
 
 def validate_input_1000Genomes(input_text, args):
-    db = args.db
-    tbi_file = db + ".tbi"
-    if not os.path.exists(tbi_file):
-        sys.exit(f"ERROR: {tbi_file} 1000Genomes --db input not found")
-    tabix_file = pysam.TabixFile(db)
-    input_text = input_text.replace(",", "")
-    if ":" not in input_text or "-" not in input_text:
+    region = parse_region_text(input_text)
+    if region is None:
         return False
-    chrom, positions = input_text.split(":")
-    start, end = map(int, positions.split("-"))
+    chrom, start, end = region
     difference = end - start
     if difference < 0:
         return "The start position must be less than the end position."
-    if difference > 1000000:
+    if difference > MAX_REGION_SIZE:
         return (
             "The region is too large. Please enter a region smaller than 1,000,000 bp."
         )
-
-    valid_chromosomes = set()
-    for chromosome in tabix_file.contigs:
-        valid_chromosomes.add(chromosome)
-    if chrom not in valid_chromosomes:
-        return "Invalid chromosome. Chromsome not recognized/not present in the data."
-    try:
-        records = tabix_file.fetch(chrom, start, end)
-        for record in records:
-            return True
-        return "No data found for the given interval."
-    except ValueError:
-        return False
+    with pysam.TabixFile(args.db) as tabix_file:
+        if chrom not in tabix_file.contigs:
+            return "Invalid chromosome. Chromsome not recognized/not present in the data."
+        try:
+            for _ in tabix_file.fetch(chrom, start, end):
+                return True
+        except ValueError:
+            return False
+    return "No data found for the given interval."
 
 
 def make_gene_to_coords_dict(gff_file):
@@ -1758,7 +1796,17 @@ def input_box(app, args):
                     ),
                     None,
                 )
-            window = Region(window)
+            try:
+                window = Region(window)
+            except RegionError:
+                return (
+                    html.Div(
+                        dcc.Input(type="text", value="error"),
+                        id="input-box",
+                        style={"height": "30px", "margin": "0px 2px"},
+                    ),
+                    None,
+                )
             if "button-o3" == ctx.triggered_id:
                 window = window * 3
             elif "button-o10" == ctx.triggered_id:
