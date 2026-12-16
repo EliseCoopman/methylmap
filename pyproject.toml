@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "methylmap"
+dynamic = ["version"]
+description = "Plotting tool for population scale nucleotide modifications."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Elise Coopman", email = "elisecoopman@yahoo.com" }]
+keywords = ["methylation", "plot"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Programming Language :: Python :: 3",
+]
+requires-python = ">=3.11"
+# lower bounds only, as methylmap is also installed as a library (PyPI, bioconda);
+# the web app's exact versions are in uv.lock
+dependencies = [
+    # Dash 4 is a major upgrade still to be tested (also for pathSTR)
+    "dash>=3.4.0,<4",
+    "dash-bootstrap-components>=2.0.4",
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "plotly>=6.0",
+    "pysam>=0.23",
+    "scipy>=1.13",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+# serving the web app (app.py) in production
+app = ["gunicorn>=23.0"]
+
+[project.urls]
+Homepage = "https://github.com/EliseCoopman/methylmap"
+
+[project.scripts]
+methylmap = "methylmap.methylmap:main"
+
+[tool.setuptools]
+packages = ["methylmap", "scripts"]
+
+[tool.setuptools.dynamic]
+version = { attr = "methylmap.version.__version__" }

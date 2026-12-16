@@ -2,7 +2,7 @@ import methylmap.plots as plots
 import methylmap.annotation as annot
 import methylmap.dendro as dendrogram
 from methylmap.import_data import read_mods
-from methylmap.region import Region
+from methylmap.region import Region, RegionError
 from methylmap.version import __version__
 
 
@@ -444,6 +444,9 @@ def main():
         return {"display": "none"}
 
     app.title = "methylmap"
+    if args.debug and args.host not in ("127.0.0.1", "localhost", "::1"):
+        # the Werkzeug debugger allows code execution; never expose it on the network
+        sys.exit(f"Refusing to run with --debug on non-loopback host {args.host}")
     app.run(host=args.host, port=args.port, debug=args.debug)
 
 
@@ -532,6 +535,11 @@ def get_args():
     if args.files or args.table or args.tsv:
         if not args.window:
             sys.exit("ERROR: please provide a genomic region with --window")
+    if args.window:
+        try:
+            Region(args.window)
+        except RegionError as e:
+            sys.exit(f"ERROR: {e}")
     if args.tsv:
         if args.groups:
             sys.exit("ERROR: --groups is not supported when input is an overviewtable")
@@ -589,7 +597,7 @@ def process_fig(
         logging.info("Performing hierarchical clustering")
         mod_data, den, list_sorted_samples = dendrogram.make_dendro(mod_data)
     if output is not False:
-        mod_data.to_csv(output, sep="\t", na_rep=np.NaN, header=True)
+        mod_data.to_csv(output, sep="\t", na_rep=np.nan, header=True)
     fig = plots.plot_methylation(subplots, mod_data, num_col, num_row, color_scale)
     if annotation:
         window = Region(window)

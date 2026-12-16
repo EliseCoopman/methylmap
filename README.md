@@ -68,6 +68,26 @@ python multiparsetable.py --files nanopolishfileA.tsv nanopolishfileB.tsv --outp
   If you would like to use another annotation file, please upload your request through the Github Issues page.
 
 
+#### Running the web application
+
+The web application's dependencies are locked with [uv](https://docs.astral.sh/uv/) (`uv.lock`). To run it locally:
+
+```bash
+uv sync --frozen --extra app
+uv run --frozen python app.py --db 1000Genomes_all.tsv.gz --gff annotation_sorted.gff3.gz --annotationdir annotation/
+```
+
+The `Containerfile` builds an image that serves the app with gunicorn on port 8080, as a non-root user. The data is mounted at `/data`, and the paths can be changed with environment variables:
+
+| Variable | Default |
+|---|---|
+| `METHYLMAP_DB` | `/data/1000Genomes_all.tsv.gz` (with its `.tbi` index) |
+| `METHYLMAP_ANNOTATIONDIR` | `/data/annotation` (the `*_sorted.gff3.gz` files offered in the app) |
+| `METHYLMAP_GFF` | `/data/annotation/gencode_sorted.gff3.gz` (gene names for the search box) |
+| `APP_BASE_PATH` | `/` (serve the app under a sub path, e.g. behind a reverse proxy) |
+
+Tests: `uv run --frozen python -m unittest discover -s test -p 'test_*.py'`. They use a small synthetic dataset written by `test/make_test_data.py`.
+
 ### METHYLMAP COMMAND LINE TOOL
 
 #### INPUT POSSIBILITIES

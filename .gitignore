@@ -9,3 +9,6 @@ dist/
 
 1000Genomes_ONT/1000Genomes_all.tsv.gz
 1000Genomes_ONT/1000Genomes_all.tsv.gz.tbi
+# uv
+.venv/
+__pycache__/

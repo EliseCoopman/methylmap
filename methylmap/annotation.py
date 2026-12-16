@@ -1,11 +1,11 @@
 import itertools
 import logging
-import shlex
 import sys
 import pandas as pd
 from pathlib import Path
 from methylmap.region import Region
-import subprocess
+import pysam
+from methylmap.tabix import fetch_table
 from plotly.colors import DEFAULT_PLOTLY_COLORS as plcolors
 import plotly.graph_objects as go
 
@@ -71,39 +71,14 @@ def parse_annotation(gff, window):
     type = annot_file_type(gff)
     logging.info(f"Parsing {type} file...")
     if not Path(gff + ".tbi").is_file():
-        try:
-            logging.info(
-                "Make .tbi file from annotion file for fast selection window of interest."
-            )
-            tabix_gff = subprocess.Popen(
-                shlex.split(f"tabix -p gff {gff}"), stderr=subprocess.PIPE
-            )
-        except FileNotFoundError as e:
-            logging.error("Error when making a .tbi file.")
-            logging.error(e, exc_info=True)
-            sys.stderr.write("\n\nERROR when making a .tbi file.\n")
-            sys.stderr.write("Is tabix installed and on the PATH?.")
-            sys.stderr.write(f"\n\n\nDetailed error: {tabix_gff.stderr.read()}\n")
-            raise
-        if tabix_gff.returncode:
-            sys.exit(f"\n\n\nReceived tabix error:\n{tabix_gff.stderr.read()}\n")
-    try:
-        logging.info(f"Reading {gff} using a tabix stream.")
-        tabix_stream = subprocess.Popen(
-            ["tabix", gff, window.fmt], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        logging.info(
+            "Make .tbi file from annotion file for fast selection window of interest."
         )
-    except FileNotFoundError as e:
-        logging.error("Error when opening a tabix stream.")
-        logging.error(e, exc_info=True)
-        sys.stderr.write("\n\nERROR when opening a tabix stream.\n")
-        sys.stderr.write(f"\n\n\nDetailed error: {tabix_stream.stderr.read()}\n")
-        raise
-    if tabix_stream.returncode:
-        sys.exit(f"\n\n\nReceived tabix error:\n{tabix_stream.stderr.read()}\n")
-    annotationfile = pd.read_csv(
-        tabix_stream.stdout,
-        sep="\t",
-        header=None,
+        pysam.tabix_index(gff, preset="gff", keep_original=True)
+    logging.info(f"Reading {gff} in window {window.fmt}.")
+    annotationfile = fetch_table(
+        gff,
+        window,
         names=[
             "chromosome",
             "source",

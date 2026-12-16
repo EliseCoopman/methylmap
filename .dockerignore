@@ -1,0 +1,11 @@
+.git/
+.gitea/
+.github/
+README.md
+1000Genomes_ONT/
+example/
+test/
+
+# dev only; the image creates its own venv from uv.lock
+.venv/
+__pycache__/

@@ -1,0 +1,33 @@
+name: test
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+    # install from uv.lock, the same dependency set the Containerfile ships
+    - uses: astral-sh/setup-uv@v7
+    - name: install
+      run: uv sync --frozen --extra app
+    - name: unit tests
+      run: uv run --frozen python -m unittest discover -s test -p 'test_*.py'
+    - name: serve with gunicorn, as in the container
+      run: |
+        set -e
+        uv run --frozen python test/make_test_data.py test_data
+        METHYLMAP_DATA=test_data uv run --frozen gunicorn --bind 127.0.0.1:8080 \
+          "app:create_wsgi_app()" &
+        for _ in $(seq 1 30); do
+          curl -fsS http://127.0.0.1:8080/ | grep -qF "<title>methylmap</title>" && break
+          sleep 2
+        done
+        curl -fsS http://127.0.0.1:8080/ | grep -qF "<title>methylmap</title>"
+        curl -fsS http://127.0.0.1:8080/_dash-layout > /dev/null
+        kill %1
